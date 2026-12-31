@@ -237,6 +237,7 @@ hr.sep{border:0;border-top:1px solid var(--line);margin:14px 0}
 <div class="ovl" id="ovl"><div class="sheet" id="sheet"></div></div>
 <div id="toast"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 "use strict";
 /* ============ Prasátko — osobní finanční appka ============ */
@@ -283,6 +284,7 @@ function save(sync){
   db.meta.updatedAt=Date.now();
   try{localStorage.setItem(KEY,JSON.stringify(db));}catch(e){toast('Nepodařilo se uložit');}
   if(sync!==false)autoPush();
+  cloudAuto();
 }
 function setTheme(t){db.settings.theme=t;document.documentElement.setAttribute('data-theme',t);const tc=THEMES.find(x=>x[0]===t);if(tc)document.querySelector('meta[name=theme-color]').setAttribute('content',tc[1]);}
 
@@ -976,7 +978,7 @@ async function sheetPull(manual){
       const url=db.settings.sheetUrl,auto=db.settings.autoSync;
       SYNC_KEYS.forEach(k=>{if(d.data[k]!=null)db[k]=d.data[k];});
       db.settings.sheetUrl=url;db.settings.autoSync=auto;
-      localStorage.setItem(KEY,JSON.stringify(db));
+      localStorage.setItem(KEY,JSON.stringify(db));cloudAuto();
       if(manual)toast('Staženo ze Sheetu ⬇️');
       setTheme(db.settings.theme);render();
     }else if(manual)toast('Sheet je zatím prázdný');
@@ -1030,12 +1032,45 @@ function wizFinish(){
   db.settings.setupDone=true;save();closeSheet();toast('Vítej! 🐷 Přidej první výdaj tlačítkem ＋');go('home');
 }
 
+/* ============ CLOUD (Supabase, stejný účet jako Plánovač a ChapterLog) ============
+   Pravidla: novější verze vyhrává (meta.updatedAt, stejně jako u Sheetu); prázdná data se do cloudu nikdy neposílají;
+   databáze si před každou změnou sama ukládá zálohu (tabulka piggy_backups). Sync do Sheetu běží dál beze změny. */
+const SB_URL='https://dxhynyicmychcwlmjcbp.supabase.co',SB_KEY='sb_publishable_cEnS4txaQlqbGLoma5Sm-A_Abi_6scT';
+let sbc=null,cUser=null,cT=null,cReady=false,cBusy=false;
+try{if(window.supabase)sbc=window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});}catch(e){sbc=null;}
+function hasData(d){return !!(d&&((d.accounts&&d.accounts.length)||(d.txns&&d.txns.length)||(d.loans&&d.loans.length)||Object.keys(d.hours||{}).length));}
+async function cloudInit(){
+  if(!sbc||cBusy)return;cBusy=true;
+  try{
+    if(!cUser){const{data}=await sbc.auth.getSession();cUser=data.session&&data.session.user;}
+    if(!cUser){cBusy=false;return;}
+    const{data:row,error}=await sbc.from('piggy').select('data').eq('user_id',cUser.id).maybeSingle();
+    if(error)throw error;
+    const c=row&&row.data,ct=(c&&c.meta&&c.meta.updatedAt)||0,lt=(db.meta&&db.meta.updatedAt)||0;
+    if(c&&hasData(c)&&(ct>lt||!hasData(db))){
+      const wasNew=!db.settings.setupDone;
+      SYNC_KEYS.forEach(k=>{if(c[k]!=null)db[k]=c[k];});
+      localStorage.setItem(KEY,JSON.stringify(db));setTheme(db.settings.theme);if(wasNew)closeSheet();render();toast('Načteno z cloudu ☁️');
+      cReady=true;
+    }else{cReady=true;if(hasData(db)&&lt>ct)await cloudPush();}
+  }catch(e){cReady=false;}
+  cBusy=false;
+}
+async function cloudPush(){
+  if(!sbc||!cUser||!cReady||!hasData(db))return;
+  try{const{error}=await sbc.from('piggy').upsert({user_id:cUser.id,data:payload()});if(error)throw error;cloudAuto.dirty=false;}catch(e){cloudAuto.dirty=true;}
+}
+function cloudAuto(){if(!sbc)return;cloudAuto.dirty=true;clearTimeout(cT);cT=setTimeout(()=>{if(cReady)cloudPush();else cloudInit();},1500);}
+window.addEventListener('online',()=>{if(!cReady)cloudInit();else if(cloudAuto.dirty)cloudPush();});
+window.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){if(cloudAuto.dirty&&cReady){clearTimeout(cT);cloudPush();}}else if(!cReady)cloudInit();});
+
 /* ============ BOOT ============ */
 $('#fab').addEventListener('click',mExpense.bind(null,undefined,undefined));
 load();setTheme(db.settings.theme);buildNav();curPeriod=periodKeyOf(today());
 go('home');
 if(sheetOn())sheetPull(false);
-if(!db.settings.setupDone)setTimeout(runWizard,350);
+cloudInit();
+setTimeout(()=>{if(!db.settings.setupDone)runWizard();},900);
 </script>
 </body>
 </html>
